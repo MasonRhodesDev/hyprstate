@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name:           hyprstate
-Version:        2.12.1
+Version:        2.12.2
 Release:        1%{?dist}
 Summary:        Hyprland session/power state machine (lid, monitors, profiles, GPU, powerd)
 License:        MIT
@@ -100,6 +100,17 @@ fi
 %dir %attr(2775,root,monitor-profiles) %{_sysconfdir}/monitor-profiles
 
 %changelog
+* Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 2.12.2-1
+- Security update. The D-Bus library had a hole that let another program on
+  the same machine make the power service stop answering. zbus 6.9.0 closes
+  it (RUSTSEC-2026-0724).
+- serde_json 1.0.157 clears three more advisories that did not affect
+  hyprstate (RUSTSEC-2026-0649, 0650 and 0659).
+- jiff replaces the unmaintained chrono (RUSTSEC-2026-0543). Dates look the
+  same as before.
+- POWER_SPEC.md and GPU_SPEC.md are no longer installed.
+- Settings, commands and behaviour are otherwise unchanged.
+
 * Tue Nov 10 2026 Mason Rhodes <mrhodesdev@gmail.com> - 2.12.1-1
 - The internal panel comes back on when it becomes the only output. The
   only-output guard refused to turn the panel off but never turned it on, so

@@ -485,6 +485,10 @@ pub async fn run(mut rx: mpsc::Receiver<Event>, mut ctx: Context, fx: Effectors)
                 Some(ev) => ev,
                 None => break,
             },
+            client = telem.next_client() => {
+                telem.welcome(client, &ctx);
+                continue;
+            }
             name = &mut shutdown => {
                 info!("{name}: shutting down in {}", ctx.state.as_str());
                 break;

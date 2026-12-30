@@ -1,11 +1,12 @@
 use std::hash::{Hash, Hasher};
-use std::io::Write;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tracing::debug;
+use tokio::net::UnixListener;
+use tracing::{debug, warn};
 
 use super::ctx::Context;
 use crate::paths;
@@ -13,6 +14,7 @@ use crate::pure::fsm::State;
 use crate::pure::power::power_base_state;
 
 pub const TELEMETRY_VERSION: u32 = 2;
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetryFrame {
@@ -24,6 +26,34 @@ pub struct TelemetryFrame {
     pub to: &'static str,
     pub ctx: FrameCtx,
     pub effectors: Vec<&'static str>,
+}
+
+impl TelemetryFrame {
+    fn new(
+        ctx: FrameCtx,
+        kind: &'static str,
+        event: &'static str,
+        from: State,
+        to: State,
+        effectors: Vec<&'static str>,
+    ) -> Self {
+        Self {
+            version: TELEMETRY_VERSION,
+            ts: now_ms(),
+            kind,
+            from: from.as_str(),
+            event,
+            to: to.as_str(),
+            ctx,
+            effectors,
+        }
+    }
+
+    fn to_line(&self) -> Option<Vec<u8>> {
+        let mut line = serde_json::to_vec(self).ok()?;
+        line.push(b'\n');
+        Some(line)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -82,18 +112,21 @@ impl FrameCtx {
 pub struct TelemetryEmitter {
     sock_path: PathBuf,
     listener: Option<UnixListener>,
-    stream: Option<UnixStream>,
+    clients: Vec<UnixStream>,
     last_fp: Option<u64>,
 }
 
 impl TelemetryEmitter {
     pub fn new() -> Self {
-        let sock_path = paths::telemetry_sock_path();
+        Self::bind(paths::telemetry_sock_path())
+    }
+
+    fn bind(sock_path: PathBuf) -> Self {
         let listener = bind_listener(&sock_path);
         Self {
             sock_path,
             listener,
-            stream: None,
+            clients: Vec::new(),
             last_fp: None,
         }
     }
@@ -107,36 +140,48 @@ impl TelemetryEmitter {
         to: State,
         effectors: Vec<&'static str>,
     ) {
-        let frame = TelemetryFrame {
-            version: TELEMETRY_VERSION,
-            ts: now_ms(),
+        self.emit_if_changed(&TelemetryFrame::new(
+            FrameCtx::from_context(ctx),
             kind,
-            from: from.as_str(),
             event,
-            to: to.as_str(),
-            ctx: FrameCtx::from_context(ctx),
+            from,
+            to,
             effectors,
-        };
-        self.emit_if_changed(&frame);
+        ));
     }
 
-    pub fn emit(&mut self, frame: &TelemetryFrame) -> bool {
-        let Ok(mut buf) = serde_json::to_vec(frame) else {
-            return false;
+    pub async fn next_client(&self) -> UnixStream {
+        let Some(listener) = self.listener.as_ref() else {
+            return std::future::pending().await;
         };
-        buf.push(b'\n');
-
-        self.accept_clients();
-        if let Some(ref mut s) = self.stream {
-            match s.write_all(&buf) {
-                Ok(()) => return true,
-                Err(_) => {
-                    self.stream = None;
-                    self.last_fp = None;
+        loop {
+            let accepted = match listener.accept().await {
+                Ok((stream, _)) => stream.into_std(),
+                Err(e) => Err(e),
+            };
+            match accepted {
+                Ok(stream) => return stream,
+                Err(e) => {
+                    warn!("telemetry: accept failed: {e}");
+                    tokio::time::sleep(ACCEPT_RETRY).await;
                 }
             }
         }
-        false
+    }
+
+    pub fn welcome(&mut self, client: UnixStream, ctx: &Context) {
+        self.add_client(client, FrameCtx::from_context(ctx), ctx.state);
+    }
+
+    fn add_client(&mut self, mut client: UnixStream, ctx: FrameCtx, state: State) {
+        self.clients.retain_mut(is_connected);
+        let frame =
+            TelemetryFrame::new(ctx, "snapshot", "ClientConnected", state, state, Vec::new());
+        if let Some(line) = frame.to_line()
+            && client.write_all(&line).is_ok()
+        {
+            self.clients.push(client);
+        }
     }
 
     fn emit_if_changed(&mut self, frame: &TelemetryFrame) {
@@ -148,34 +193,21 @@ impl TelemetryEmitter {
         for e in &frame.effectors {
             e.hash(&mut h);
         }
-        let fp = {
-            let mut combined = frame.ctx.fingerprint();
-            combined ^= h.finish();
-            combined
-        };
+        let fp = frame.ctx.fingerprint() ^ h.finish();
         if self.last_fp == Some(fp) {
             return;
         }
-        if self.emit(frame) {
+        if let Some(line) = frame.to_line() {
+            self.clients.retain_mut(|c| c.write_all(&line).is_ok());
             self.last_fp = Some(fp);
         }
     }
+}
 
-    fn accept_clients(&mut self) {
-        let Some(listener) = self.listener.as_ref() else {
-            return;
-        };
-        loop {
-            match listener.accept() {
-                Ok((s, _)) => {
-                    if s.set_nonblocking(true).is_ok() {
-                        self.stream = Some(s);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
+fn is_connected(client: &mut UnixStream) -> bool {
+    match client.read(&mut [0; 64]) {
+        Ok(n) => n > 0,
+        Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
     }
 }
 
@@ -201,7 +233,6 @@ fn bind_listener(path: &PathBuf) -> Option<UnixListener> {
         let _ = std::fs::create_dir_all(parent);
     }
     let listener = UnixListener::bind(path).ok()?;
-    listener.set_nonblocking(true).ok()?;
     debug!("telemetry: listening on {}", path.display());
     Some(listener)
 }
@@ -268,5 +299,89 @@ mod tests {
         };
         let b = a.clone();
         assert_eq!(a.fingerprint(), b.fingerprint());
+    }
+
+    fn ctx(locked: bool) -> FrameCtx {
+        FrameCtx {
+            lid_closed: false,
+            ext_mon_count: 2,
+            inhibitor: false,
+            locked,
+            on_ac: true,
+            low_battery: false,
+            power_base: "docked-ac".into(),
+            desired_profile: "balanced".into(),
+            applied_profile: "balanced".into(),
+            active_profile: "dual".into(),
+        }
+    }
+
+    fn tick(locked: bool) -> TelemetryFrame {
+        TelemetryFrame::new(
+            ctx(locked),
+            "snapshot",
+            "ReconcileTick",
+            State::LidOpen,
+            State::LidOpen,
+            Vec::new(),
+        )
+    }
+
+    fn emitter(name: &str) -> TelemetryEmitter {
+        let file = format!("hyprstate-telemetry-{}-{name}.sock", std::process::id());
+        TelemetryEmitter::bind(std::env::temp_dir().join(file))
+    }
+
+    async fn connect(telem: &mut TelemetryEmitter, locked: bool) -> UnixStream {
+        let client = UnixStream::connect(&telem.sock_path).expect("connect");
+        client.set_nonblocking(true).expect("nonblocking");
+        let accepted = tokio::time::timeout(Duration::from_secs(5), telem.next_client())
+            .await
+            .expect("accept without a state change");
+        telem.add_client(accepted, ctx(locked), State::LidOpen);
+        client
+    }
+
+    fn received(client: &mut UnixStream) -> Vec<serde_json::Value> {
+        let mut buf = [0; 8192];
+        let n = client.read(&mut buf).unwrap_or(0);
+        buf[..n]
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).expect("json line"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn new_client_gets_current_state_without_a_change() {
+        let mut telem = emitter("greet");
+        telem.emit_if_changed(&tick(true));
+        let mut client = connect(&mut telem, true).await;
+        let frames = received(&mut client);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["kind"], "snapshot");
+        assert_eq!(frames[0]["to"], "LID_OPEN");
+        assert_eq!(frames[0]["ctx"]["locked"], true);
+    }
+
+    #[tokio::test]
+    async fn every_client_gets_changes_and_no_repeats() {
+        let mut telem = emitter("many");
+        let mut first = connect(&mut telem, false).await;
+        let mut second = connect(&mut telem, false).await;
+        received(&mut first);
+        received(&mut second);
+        telem.emit_if_changed(&tick(true));
+        telem.emit_if_changed(&tick(true));
+        assert_eq!(received(&mut first).len(), 1);
+        assert_eq!(received(&mut second).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closed_clients_are_dropped_when_another_connects() {
+        let mut telem = emitter("closed");
+        drop(connect(&mut telem, false).await);
+        let _open = connect(&mut telem, false).await;
+        assert_eq!(telem.clients.len(), 1);
     }
 }

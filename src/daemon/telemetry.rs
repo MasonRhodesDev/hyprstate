@@ -15,6 +15,7 @@ use crate::pure::power::power_base_state;
 
 pub const TELEMETRY_VERSION: u32 = 2;
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+const MAX_CLIENTS: usize = 16;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TelemetryFrame {
@@ -180,7 +181,11 @@ impl TelemetryEmitter {
         if let Some(line) = frame.to_line()
             && client.write_all(&line).is_ok()
         {
+            if self.clients.len() >= MAX_CLIENTS {
+                self.clients.remove(0);
+            }
             self.clients.push(client);
+            self.last_fp = None;
         }
     }
 
@@ -383,5 +388,33 @@ mod tests {
         drop(connect(&mut telem, false).await);
         let _open = connect(&mut telem, false).await;
         assert_eq!(telem.clients.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn state_that_returns_to_the_last_frame_reaches_a_newer_client() {
+        let mut telem = emitter("return");
+        telem.emit_if_changed(&tick(false));
+        let mut client = connect(&mut telem, true).await;
+        received(&mut client);
+        telem.emit_if_changed(&tick(false));
+        let frames = received(&mut client);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["ctx"]["locked"], false);
+    }
+
+    #[tokio::test]
+    async fn oldest_client_makes_room_at_the_limit() {
+        let mut telem = emitter("limit");
+        let mut clients = Vec::new();
+        for _ in 0..=MAX_CLIENTS {
+            clients.push(connect(&mut telem, false).await);
+        }
+        assert_eq!(telem.clients.len(), MAX_CLIENTS);
+        for client in &mut clients {
+            received(client);
+        }
+        telem.emit_if_changed(&tick(true));
+        assert!(received(&mut clients[0]).is_empty());
+        assert_eq!(received(&mut clients[MAX_CLIENTS]).len(), 1);
     }
 }

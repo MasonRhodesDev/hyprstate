@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name:           hyprstate
-Version:        2.12.3
+Version:        2.12.4
 Release:        1%{?dist}
 Summary:        Hyprland session/power state machine (lid, monitors, profiles, GPU, powerd)
 License:        MIT
@@ -100,6 +100,11 @@ fi
 %dir %attr(2775,root,monitor-profiles) %{_sysconfdir}/monitor-profiles
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 2.12.4-1
+- Send the current state to a telemetry client as soon as it connects, so the
+  Help page in dials fills in when it opens.
+- Serve up to 16 telemetry clients at once instead of one.
+
 * Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 2.12.3-1
 - Security update of the D-Bus library, zbus 6.10.0 (RUSTSEC-2026-0740).
 - Settings, commands and behaviour are unchanged.

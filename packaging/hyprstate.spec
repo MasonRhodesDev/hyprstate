@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name:           hyprstate
-Version:        2.12.2
+Version:        2.12.3
 Release:        1%{?dist}
 Summary:        Hyprland session/power state machine (lid, monitors, profiles, GPU, powerd)
 License:        MIT
@@ -100,6 +100,10 @@ fi
 %dir %attr(2775,root,monitor-profiles) %{_sysconfdir}/monitor-profiles
 
 %changelog
+* Tue Dec 29 2026 Mason Rhodes <mrhodesdev@gmail.com> - 2.12.3-1
+- Security update of the D-Bus library, zbus 6.10.0 (RUSTSEC-2026-0740).
+- Settings, commands and behaviour are unchanged.
+
 * Mon Dec 28 2026 Mason Rhodes <mrhodesdev@gmail.com> - 2.12.2-1
 - Security update. The D-Bus library had a hole that let another program on
   the same machine make the power service stop answering. zbus 6.9.0 closes

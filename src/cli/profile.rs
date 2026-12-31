@@ -131,16 +131,32 @@ fn legacy_files(dir: &Path, only: Option<&str>) -> Vec<PathBuf> {
     files
 }
 
-fn verify_dirs(dirs: &ProfileDirs, only: Option<&str>) -> (usize, Vec<String>) {
-    let snapshots = monitor_snapshot_all();
-    let connected = snapshots
-        .iter()
-        .map(|m| monitor_profiles::ConnectedOutput {
-            name: m.name.clone(),
-            description: m.description.clone(),
-        })
-        .collect::<Vec<_>>();
-    let signature = monitor_signature();
+#[derive(Default)]
+struct LiveMonitors {
+    connected: Vec<monitor_profiles::ConnectedOutput>,
+    signature: Vec<String>,
+}
+
+impl LiveMonitors {
+    fn query() -> Self {
+        Self {
+            connected: monitor_snapshot_all()
+                .into_iter()
+                .map(|m| monitor_profiles::ConnectedOutput {
+                    name: m.name,
+                    description: m.description,
+                })
+                .collect(),
+            signature: monitor_signature(),
+        }
+    }
+}
+
+fn verify_dirs(
+    dirs: &ProfileDirs,
+    only: Option<&str>,
+    monitors: &LiveMonitors,
+) -> (usize, Vec<String>) {
     let mut count = 0;
     let mut differences = Vec::new();
     for legacy_path in legacy_files(&dirs.user, only) {
@@ -170,8 +186,8 @@ fn verify_dirs(dirs: &ProfileDirs, only: Option<&str>) -> (usize, Vec<String>) {
         let live = b
             .matches
             .iter()
-            .all(|m| monitor_profiles::match_in_signature(m, &signature))
-            .then_some(connected.as_slice());
+            .all(|m| monitor_profiles::match_in_signature(m, &monitors.signature))
+            .then_some(monitors.connected.as_slice());
         if a.monitors.is_empty() && b.monitors.is_empty() {
             differences.push(format!(
                 "{name}: resolves to zero monitors on both sides — the layout was \
@@ -266,7 +282,12 @@ fn save_profile(
     0
 }
 
-fn migrate_profiles(dirs: &ProfileDirs, only: Option<&str>, opts: &SaveOpts) -> i32 {
+fn migrate_profiles(
+    dirs: &ProfileDirs,
+    only: Option<&str>,
+    opts: &SaveOpts,
+    monitors: &LiveMonitors,
+) -> i32 {
     let mut converted = 0;
     for legacy_path in legacy_files(&dirs.user, only) {
         let stem = legacy_path.file_stem().unwrap().to_string_lossy();
@@ -330,7 +351,7 @@ fn migrate_profiles(dirs: &ProfileDirs, only: Option<&str>, opts: &SaveOpts) -> 
         println!("{converted} profiles would be migrated");
         return 0;
     }
-    let (count, differences) = verify_dirs(dirs, only);
+    let (count, differences) = verify_dirs(dirs, only, monitors);
     if !differences.is_empty() {
         for difference in differences {
             eprintln!("{difference}");
@@ -432,9 +453,10 @@ pub fn run(action: &str, name: Option<&str>, save: &SaveOpts) -> i32 {
             println!("switched to {name}");
             0
         }
-        "migrate" => migrate_profiles(&ProfileDirs::from_env(), name, save),
+        "migrate" => migrate_profiles(&ProfileDirs::from_env(), name, save, &LiveMonitors::query()),
         "verify" => {
-            let (count, differences) = verify_dirs(&ProfileDirs::from_env(), name);
+            let (count, differences) =
+                verify_dirs(&ProfileDirs::from_env(), name, &LiveMonitors::query());
             if differences.is_empty() {
                 println!("{count} profiles verified identical");
                 0
@@ -641,7 +663,7 @@ mod tests {
 
     fn migrate_desk(t: &TempDirs, force: bool) -> i32 {
         fs::write(t.user("desk.conf"), LEGACY_CONF).unwrap();
-        migrate_profiles(&t.dirs, None, &opts(force))
+        migrate_profiles(&t.dirs, None, &opts(force), &LiveMonitors::default())
     }
 
     type Action = fn(&TempDirs, bool) -> i32;
@@ -749,7 +771,10 @@ mod tests {
             dry_run: true,
             ..opts(true)
         };
-        assert_eq!(migrate_profiles(&t.dirs, None, &dry), 0);
+        assert_eq!(
+            migrate_profiles(&t.dirs, None, &dry, &LiveMonitors::default()),
+            0
+        );
         assert_eq!(fs::read_to_string(t.user("desk.toml")).unwrap(), OLD_TOML);
         assert!(!t.shared("desk.toml").exists());
     }
@@ -761,7 +786,10 @@ mod tests {
         fs::write(t.shared("desk.toml"), &source).unwrap();
         load_profiles_merged(&t.dirs.user, &t.dirs.shared);
         assert!(t.user("desk.lua").exists());
-        assert_eq!(migrate_profiles(&t.dirs, None, &opts(true)), 0);
+        assert_eq!(
+            migrate_profiles(&t.dirs, None, &opts(true), &LiveMonitors::default()),
+            0
+        );
         assert_eq!(fs::read_to_string(t.shared("desk.toml")).unwrap(), source);
     }
 
@@ -769,8 +797,15 @@ mod tests {
     fn verify_compares_with_the_shared_profile() {
         let t = TempDirs::new("verify-shared", true);
         assert_eq!(migrate_desk(&t, false), 0);
-        assert_eq!(verify_dirs(&t.dirs, None), (1, vec![]));
+        assert_eq!(
+            verify_dirs(&t.dirs, None, &LiveMonitors::default()),
+            (1, vec![])
+        );
         fs::write(t.shared("desk.toml"), OLD_TOML).unwrap();
-        assert!(!verify_dirs(&t.dirs, None).1.is_empty());
+        assert!(
+            !verify_dirs(&t.dirs, None, &LiveMonitors::default())
+                .1
+                .is_empty()
+        );
     }
 }

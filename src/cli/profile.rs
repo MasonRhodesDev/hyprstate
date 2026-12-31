@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 
 use crate::pure::profiles::{EdpPolicy, GpuPref, render_profile_lua};
 use crate::sysio::profiles::{
-    active_profile_name, load_profiles, monitor_signature, monitor_snapshot_all,
-    repoint_active_profile, write_if_changed_atomic,
+    ProfileDirs, active_profile_name, is_rendered, load_profiles, monitor_signature,
+    monitor_snapshot_all, render_to_dir, repoint_active_profile,
 };
+use hyprstate_fsm::profiles::MonitorSnapshot;
 use monitor_profiles::to_toml;
 
 pub struct SaveOpts {
@@ -131,7 +132,7 @@ fn legacy_files(dir: &Path, only: Option<&str>) -> Vec<PathBuf> {
     files
 }
 
-fn verify_dir(dir: &Path, only: Option<&str>) -> (usize, Vec<String>) {
+fn verify_dirs(dirs: &ProfileDirs, only: Option<&str>) -> (usize, Vec<String>) {
     let snapshots = monitor_snapshot_all();
     let connected = snapshots
         .iter()
@@ -143,10 +144,12 @@ fn verify_dir(dir: &Path, only: Option<&str>) -> (usize, Vec<String>) {
     let signature = monitor_signature();
     let mut count = 0;
     let mut differences = Vec::new();
-    for legacy_path in legacy_files(dir, only) {
+    for legacy_path in legacy_files(&dirs.user, only) {
         let name = legacy_path.file_stem().unwrap().to_string_lossy();
-        let toml_path = legacy_path.with_extension("toml");
-        if !toml_path.exists() {
+        let Some(toml_path) = dirs.existing(&name) else {
+            continue;
+        };
+        if is_rendered(&legacy_path) {
             continue;
         }
         let Ok(legacy_text) = fs::read_to_string(&legacy_path) else {
@@ -183,6 +186,162 @@ fn verify_dir(dir: &Path, only: Option<&str>) -> (usize, Vec<String>) {
     (count, differences)
 }
 
+fn warn_if_user_only(dirs: &ProfileDirs) {
+    if !dirs.shared_writable {
+        eprintln!(
+            "NOTE the login screen will not see this: it reads only {}, and you cannot write \
+             there. Membership in the monitor-profiles group gives access.",
+            dirs.shared.display()
+        );
+    }
+}
+
+fn store_profile(dirs: &ProfileDirs, name: &str, toml: &str) -> std::io::Result<PathBuf> {
+    let stored = dirs.store(name, toml)?;
+    if let Some(removed) = stored.removed_user_copy {
+        println!(
+            "removed {} so that it does not hide the shared profile",
+            removed.display()
+        );
+    }
+    Ok(stored.path)
+}
+
+fn save_profile(
+    dirs: &ProfileDirs,
+    name: &str,
+    opts: &SaveOpts,
+    monitors: &[MonitorSnapshot],
+) -> i32 {
+    if let Some(existing) = dirs.existing(name)
+        && !opts.force
+    {
+        eprintln!(
+            "profile {name} already exists at {}. Use --force to overwrite it.",
+            existing.display()
+        );
+        return 1;
+    }
+    let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+    let (text, warnings) =
+        match render_profile_lua(name, &date, monitors, opts.edp, opts.gpu, opts.priority) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("capture failed: {e}");
+                return 1;
+            }
+        };
+    for w in warnings {
+        eprintln!("WARNING {w}");
+    }
+    let (profile, migration_warnings) = match monitor_profiles::legacy::to_profile(name, &text) {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("captured profile could not be converted: {e}");
+            return 1;
+        }
+    };
+    for warning in migration_warnings {
+        eprintln!("WARNING {warning}");
+    }
+    let target = match store_profile(dirs, name, &to_toml(&profile)) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("write failed: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = render_to_dir(&dirs.user, &profile) {
+        eprintln!("render write failed: {e}");
+        return 1;
+    }
+    println!("saved {}", target.display());
+    warn_if_user_only(dirs);
+    for matched in &profile.matches {
+        println!("  match = {matched}");
+    }
+    println!(
+        "the daemon auto-selects by signature on the next monitor change; \
+         `hyprstate profile switch {name}` applies it now"
+    );
+    0
+}
+
+fn migrate_profiles(dirs: &ProfileDirs, only: Option<&str>, opts: &SaveOpts) -> i32 {
+    let mut converted = 0;
+    for legacy_path in legacy_files(&dirs.user, only) {
+        let stem = legacy_path.file_stem().unwrap().to_string_lossy();
+        if let Some(existing) = dirs.existing(&stem)
+            && !opts.force
+        {
+            println!("skipping {} (TOML exists)", existing.display());
+            continue;
+        }
+        if is_rendered(&legacy_path) {
+            println!(
+                "skipping {} (rendered from a TOML profile, not a legacy source)",
+                legacy_path.display()
+            );
+            continue;
+        }
+        let target = dirs.target(&stem);
+        let text = match fs::read_to_string(&legacy_path) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("{}: {e}", legacy_path.display());
+                return 1;
+            }
+        };
+        let (profile, warnings) = match monitor_profiles::legacy::to_profile(&stem, &text) {
+            Ok(result) => result,
+            Err(e) => {
+                eprintln!("{}: {e}", legacy_path.display());
+                return 1;
+            }
+        };
+        for warning in warnings {
+            eprintln!("WARNING {}: {warning}", legacy_path.display());
+        }
+        if profile.monitors.is_empty() {
+            eprintln!(
+                "{}: converts to zero monitors, so {} was not written. \
+                 Convert this profile by hand.",
+                legacy_path.display(),
+                target.display()
+            );
+            return 1;
+        }
+        if opts.dry_run {
+            println!("would write {}", target.display());
+        } else {
+            match store_profile(dirs, &stem, &to_toml(&profile)) {
+                Ok(path) => println!("wrote {}", path.display()),
+                Err(e) => {
+                    eprintln!("{}: {e}", target.display());
+                    return 1;
+                }
+            }
+        }
+        converted += 1;
+    }
+    if converted > 0 {
+        warn_if_user_only(dirs);
+    }
+    if opts.dry_run {
+        println!("{converted} profiles would be migrated");
+        return 0;
+    }
+    let (count, differences) = verify_dirs(dirs, only);
+    if !differences.is_empty() {
+        for difference in differences {
+            eprintln!("{difference}");
+        }
+        return 1;
+    }
+    println!("{count} profiles verified identical");
+    0
+}
+
 pub fn run(action: &str, name: Option<&str>, save: &SaveOpts) -> i32 {
     let needs_live = matches!(action, "list" | "current" | "switch" | "save");
     let profiles = if needs_live {
@@ -211,62 +370,12 @@ pub fn run(action: &str, name: Option<&str>, save: &SaveOpts) -> i32 {
                 eprintln!("profile names are [A-Za-z0-9._-]+ and must not start with '.'");
                 return 2;
             }
-            let target = paths::profiles_dir().join(format!("{name}.toml"));
-            if target.exists() && !save.force {
-                eprintln!("profile {name} already exists — use --force to overwrite");
-                return 1;
-            }
-            let monitors = monitor_snapshot_all();
-            let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
-            let (text, warnings) =
-                match render_profile_lua(name, &date, &monitors, save.edp, save.gpu, save.priority)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("capture failed: {e}");
-                        return 1;
-                    }
-                };
-            for w in warnings {
-                eprintln!("WARNING {w}");
-            }
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let (profile, migration_warnings) =
-                match monitor_profiles::legacy::to_profile(name, &text) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        eprintln!("captured profile could not be converted: {e}");
-                        return 1;
-                    }
-                };
-            for warning in migration_warnings {
-                eprintln!("WARNING {warning}");
-            }
-            let toml = to_toml(&profile);
-            if let Err(e) = write_if_changed_atomic(&target, &toml) {
-                eprintln!("write failed: {e}");
-                return 1;
-            }
-            let rendered_target = target.with_extension("lua");
-            let (rendered, render_warnings) = monitor_profiles::render::render_lua(&profile);
-            for warning in render_warnings {
-                eprintln!("WARNING {warning}");
-            }
-            if let Err(e) = write_if_changed_atomic(&rendered_target, &rendered) {
-                eprintln!("render write failed: {e}");
-                return 1;
-            }
-            println!("saved {}", target.display());
-            for matched in &profile.matches {
-                println!("  match = {matched}");
-            }
-            println!(
-                "the daemon auto-selects by signature on the next monitor change; \
-                 `hyprstate profile switch {name}` applies it now"
-            );
-            0
+            save_profile(
+                &ProfileDirs::from_env(),
+                name,
+                save,
+                &monitor_snapshot_all(),
+            )
         }
         "list" => {
             let mut sorted = profiles;
@@ -324,69 +433,9 @@ pub fn run(action: &str, name: Option<&str>, save: &SaveOpts) -> i32 {
             println!("switched to {name}");
             0
         }
-        "migrate" => {
-            let dir = paths::profiles_dir();
-            let mut converted = 0;
-            for legacy_path in legacy_files(&dir, name) {
-                let stem = legacy_path.file_stem().unwrap().to_string_lossy();
-                let target = legacy_path.with_extension("toml");
-                if target.exists() && !save.force {
-                    println!("skipping {} (TOML exists)", target.display());
-                    continue;
-                }
-                let text = match fs::read_to_string(&legacy_path) {
-                    Ok(text) => text,
-                    Err(e) => {
-                        eprintln!("{}: {e}", legacy_path.display());
-                        return 1;
-                    }
-                };
-                let (profile, warnings) = match monitor_profiles::legacy::to_profile(&stem, &text) {
-                    Ok(result) => result,
-                    Err(e) => {
-                        eprintln!("{}: {e}", legacy_path.display());
-                        return 1;
-                    }
-                };
-                for warning in warnings {
-                    eprintln!("WARNING {}: {warning}", legacy_path.display());
-                }
-                if profile.monitors.is_empty() {
-                    eprintln!(
-                        "{}: converts to zero monitors — refusing to write {}. \
-                         Convert this profile by hand.",
-                        legacy_path.display(),
-                        target.display()
-                    );
-                    return 1;
-                }
-                let serialized = to_toml(&profile);
-                if save.dry_run {
-                    println!("would write {}", target.display());
-                } else if let Err(e) = write_if_changed_atomic(&target, &serialized) {
-                    eprintln!("{}: {e}", target.display());
-                    return 1;
-                } else {
-                    println!("wrote {}", target.display());
-                }
-                converted += 1;
-            }
-            if save.dry_run {
-                println!("{converted} profiles would be migrated");
-                return 0;
-            }
-            let (count, differences) = verify_dir(&dir, name);
-            if !differences.is_empty() {
-                for difference in differences {
-                    eprintln!("{difference}");
-                }
-                return 1;
-            }
-            println!("{count} profiles verified identical");
-            0
-        }
+        "migrate" => migrate_profiles(&ProfileDirs::from_env(), name, save),
         "verify" => {
-            let (count, differences) = verify_dir(&paths::profiles_dir(), name);
+            let (count, differences) = verify_dirs(&ProfileDirs::from_env(), name);
             if differences.is_empty() {
                 println!("{count} profiles verified identical");
                 0
@@ -407,7 +456,9 @@ pub fn run(action: &str, name: Option<&str>, save: &SaveOpts) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sysio::profiles::load_profiles_merged;
     use monitor_profiles::{Mode, Monitor, Profile};
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn lua_twin_displaces_conf_for_migration() {
@@ -515,5 +566,212 @@ mod tests {
             layout.outputs.iter().map(|o| o.scale).collect::<Vec<_>>(),
             vec![1.5, 1.5, 1.6]
         );
+    }
+
+    struct TempDirs {
+        base: PathBuf,
+        dirs: ProfileDirs,
+    }
+
+    impl TempDirs {
+        fn new(tag: &str, shared_writable: bool) -> Self {
+            let base = std::env::temp_dir().join(format!("hyprstate-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let dirs = ProfileDirs {
+                user: base.join("user"),
+                shared: base.join("shared"),
+                shared_writable,
+            };
+            fs::create_dir_all(&dirs.user).unwrap();
+            fs::create_dir_all(&dirs.shared).unwrap();
+            Self { base, dirs }
+        }
+
+        fn user(&self, file: &str) -> PathBuf {
+            self.dirs.user.join(file)
+        }
+
+        fn shared(&self, file: &str) -> PathBuf {
+            self.dirs.shared.join(file)
+        }
+
+        fn effective_scale(&self, name: &str) -> f64 {
+            load_profiles_merged(&self.dirs.user, &self.dirs.shared)
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .monitors[0]
+                .scale
+        }
+    }
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    const OLD_TOML: &str = "match = [\"Panel\"]\n\n[[monitor]]\noutput = \"desc:Panel\"\nmode = \"1920x1080@60\"\nscale = 1.0\n";
+    const LEGACY_CONF: &str = "#@ match = Panel\nmonitor = desc:Panel,1920x1080@60,0x0,2\n";
+
+    fn opts(force: bool) -> SaveOpts {
+        SaveOpts {
+            edp: EdpPolicy::Auto,
+            gpu: GpuPref::Auto,
+            priority: None,
+            force,
+            dry_run: false,
+        }
+    }
+
+    fn save_desk(t: &TempDirs, force: bool) -> i32 {
+        let live = MonitorSnapshot {
+            name: "DP-1".into(),
+            description: "Panel".into(),
+            width: 1920,
+            height: 1080,
+            refresh: 60.0,
+            x: 0,
+            y: 0,
+            scale: 2.0,
+            transform: 0,
+            disabled: false,
+        };
+        save_profile(&t.dirs, "desk", &opts(force), &[live])
+    }
+
+    fn migrate_desk(t: &TempDirs, force: bool) -> i32 {
+        fs::write(t.user("desk.conf"), LEGACY_CONF).unwrap();
+        migrate_profiles(&t.dirs, None, &opts(force))
+    }
+
+    type Action = fn(&TempDirs, bool) -> i32;
+    const ACTIONS: [(&str, Action); 2] = [("save", save_desk), ("migrate", migrate_desk)];
+
+    #[test]
+    fn writes_to_the_shared_folder_when_writable() {
+        for (action, act) in ACTIONS {
+            let t = TempDirs::new(&format!("{action}-shared"), true);
+            assert_eq!(act(&t, false), 0, "{action}");
+            assert!(t.shared("desk.toml").exists(), "{action}");
+            assert!(!t.user("desk.toml").exists(), "{action}");
+            let mode = fs::metadata(t.shared("desk.toml"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o664, "{action}");
+            assert_eq!(t.effective_scale("desk"), 2.0, "{action}");
+            assert!(t.user("desk.lua").exists(), "{action}");
+            assert!(!t.shared("desk.lua").exists(), "{action}");
+        }
+    }
+
+    #[test]
+    fn writes_to_the_user_folder_without_shared_access() {
+        for (action, act) in ACTIONS {
+            let t = TempDirs::new(&format!("{action}-user"), false);
+            assert_eq!(act(&t, false), 0, "{action}");
+            assert!(t.user("desk.toml").exists(), "{action}");
+            assert_eq!(fs::read_dir(&t.dirs.shared).unwrap().count(), 0, "{action}");
+            assert_eq!(t.effective_scale("desk"), 2.0, "{action}");
+        }
+    }
+
+    #[test]
+    fn a_profile_in_either_folder_needs_force() {
+        for (action, act) in ACTIONS {
+            for in_shared in [true, false] {
+                for writable in [true, false] {
+                    let t = TempDirs::new(&format!("{action}-protect"), writable);
+                    let (kept, absent) = if in_shared {
+                        (t.shared("desk.toml"), t.user("desk.toml"))
+                    } else {
+                        (t.user("desk.toml"), t.shared("desk.toml"))
+                    };
+                    fs::write(&kept, OLD_TOML).unwrap();
+                    act(&t, false);
+                    assert_eq!(fs::read_to_string(&kept).unwrap(), OLD_TOML, "{action}");
+                    assert!(!absent.exists(), "{action}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn save_reports_failure_when_the_name_is_taken() {
+        let t = TempDirs::new("save-taken", true);
+        fs::write(t.shared("desk.toml"), OLD_TOML).unwrap();
+        assert_eq!(save_desk(&t, false), 1);
+    }
+
+    #[test]
+    fn force_replaces_the_shared_profile_and_removes_the_user_copy() {
+        for (action, act) in ACTIONS {
+            let t = TempDirs::new(&format!("{action}-force"), true);
+            fs::write(t.user("desk.toml"), OLD_TOML).unwrap();
+            fs::write(t.shared("desk.toml"), OLD_TOML).unwrap();
+            assert_eq!(act(&t, true), 0, "{action}");
+            assert!(!t.user("desk.toml").exists(), "{action}");
+            assert_eq!(t.effective_scale("desk"), 2.0, "{action}");
+        }
+    }
+
+    #[test]
+    fn force_without_shared_access_overrides_in_the_user_folder() {
+        for (action, act) in ACTIONS {
+            let t = TempDirs::new(&format!("{action}-override"), false);
+            fs::write(t.shared("desk.toml"), OLD_TOML).unwrap();
+            assert_eq!(act(&t, true), 0, "{action}");
+            assert_eq!(
+                fs::read_to_string(t.shared("desk.toml")).unwrap(),
+                OLD_TOML,
+                "{action}"
+            );
+            assert_eq!(t.effective_scale("desk"), 2.0, "{action}");
+        }
+    }
+
+    #[test]
+    fn force_keeps_a_user_folder_that_links_to_the_shared_one() {
+        let t = TempDirs::new("linked", true);
+        fs::remove_dir(&t.dirs.user).unwrap();
+        std::os::unix::fs::symlink(&t.dirs.shared, &t.dirs.user).unwrap();
+        fs::write(t.shared("desk.toml"), OLD_TOML).unwrap();
+        assert_eq!(save_desk(&t, true), 0);
+        assert_eq!(t.effective_scale("desk"), 2.0);
+    }
+
+    #[test]
+    fn migrate_dry_run_changes_nothing() {
+        let t = TempDirs::new("dry-run", true);
+        fs::write(t.user("desk.conf"), LEGACY_CONF).unwrap();
+        fs::write(t.user("desk.toml"), OLD_TOML).unwrap();
+        let dry = SaveOpts {
+            dry_run: true,
+            ..opts(true)
+        };
+        assert_eq!(migrate_profiles(&t.dirs, None, &dry), 0);
+        assert_eq!(fs::read_to_string(t.user("desk.toml")).unwrap(), OLD_TOML);
+        assert!(!t.shared("desk.toml").exists());
+    }
+
+    #[test]
+    fn migrate_force_never_reads_a_rendered_file_back() {
+        let t = TempDirs::new("rendered", true);
+        let source = format!("{OLD_TOML}enabled = false\n");
+        fs::write(t.shared("desk.toml"), &source).unwrap();
+        load_profiles_merged(&t.dirs.user, &t.dirs.shared);
+        assert!(t.user("desk.lua").exists());
+        assert_eq!(migrate_profiles(&t.dirs, None, &opts(true)), 0);
+        assert_eq!(fs::read_to_string(t.shared("desk.toml")).unwrap(), source);
+    }
+
+    #[test]
+    fn verify_compares_with_the_shared_profile() {
+        let t = TempDirs::new("verify-shared", true);
+        assert_eq!(migrate_desk(&t, false), 0);
+        assert_eq!(verify_dirs(&t.dirs, None), (1, vec![]));
+        fs::write(t.shared("desk.toml"), OLD_TOML).unwrap();
+        assert!(!verify_dirs(&t.dirs, None).1.is_empty());
     }
 }

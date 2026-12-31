@@ -1,5 +1,9 @@
+use std::ffi::CString;
 use std::fs;
+use std::io;
 use std::ops::Deref;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::paths;
@@ -15,6 +19,58 @@ impl Deref for TomlProfile {
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
+}
+
+pub struct ProfileDirs {
+    pub user: PathBuf,
+    pub shared: PathBuf,
+    pub shared_writable: bool,
+}
+
+pub struct Stored {
+    pub path: PathBuf,
+    pub removed_user_copy: Option<PathBuf>,
+}
+
+impl ProfileDirs {
+    pub fn from_env() -> Self {
+        let shared = paths::system_profiles_dir().to_path_buf();
+        Self {
+            user: paths::profiles_dir(),
+            shared_writable: is_writable_dir(&shared),
+            shared,
+        }
+    }
+
+    pub fn existing(&self, name: &str) -> Option<PathBuf> {
+        Some(toml_path(&self.user, name)).filter(|path| path.exists())
+    }
+
+    pub fn target(&self, name: &str) -> PathBuf {
+        toml_path(&self.user, name)
+    }
+
+    pub fn store(&self, name: &str, toml: &str) -> io::Result<Stored> {
+        let path = self.target(name);
+        write_if_changed_atomic(&path, toml)?;
+        Ok(Stored {
+            path,
+            removed_user_copy: None,
+        })
+    }
+}
+
+const SHARED_PROFILE_MODE: u32 = 0o664;
+
+fn toml_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.toml"))
+}
+
+fn is_writable_dir(dir: &Path) -> bool {
+    let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    dir.is_dir() && unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0
 }
 
 pub fn load_profiles() -> Vec<TomlProfile> {
@@ -52,6 +108,13 @@ pub fn profiles_source_fingerprint() -> u64 {
 
 pub fn load_profiles_merged(user_dir: &Path, system_dir: &Path) -> Vec<TomlProfile> {
     let mut profiles = load_profiles_from(user_dir);
+    if profiles.is_empty() && has_unmigrated_legacy(user_dir, system_dir) {
+        eprintln!(
+            "WARNING {}: found legacy .conf/.lua profiles but no .toml; \
+             run `hyprstate profile migrate` (TOML is the source of truth)",
+            user_dir.display()
+        );
+    }
 
     let (system, diagnostics) = load_toml_profiles_from(system_dir);
     for diagnostic in diagnostics {
@@ -94,16 +157,6 @@ pub fn load_profiles_from(dir: &Path) -> Vec<TomlProfile> {
     for diagnostic in diagnostics {
         eprintln!("WARNING {}: {}", diagnostic.source, diagnostic.message);
     }
-    if toml_profiles.is_empty() {
-        if dir_has_legacy(dir) {
-            eprintln!(
-                "WARNING {}: found legacy .conf/.lua profiles but no .toml; \
-                 run `hyprstate profile migrate` (TOML is the source of truth)",
-                dir.display()
-            );
-        }
-        return Vec::new();
-    }
     for profile in &toml_profiles {
         if let Err(e) = render_to_dir(dir, profile) {
             eprintln!("WARNING rendering {}: {e}", profile.name);
@@ -112,8 +165,12 @@ pub fn load_profiles_from(dir: &Path) -> Vec<TomlProfile> {
     toml_profiles
 }
 
-fn dir_has_legacy(dir: &Path) -> bool {
-    let Ok(rd) = fs::read_dir(dir) else {
+pub fn is_rendered(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.contains("Do not edit"))
+}
+
+fn has_unmigrated_legacy(user_dir: &Path, system_dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(user_dir) else {
         return false;
     };
     rd.flatten().any(|e| {
@@ -127,11 +184,15 @@ fn dir_has_legacy(dir: &Path) -> bool {
         {
             return false;
         }
-        fs::read_to_string(&p).is_ok_and(|t| !t.contains("Do not edit"))
+        let migrated = p
+            .file_stem()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| toml_path(system_dir, name).exists());
+        !migrated && !is_rendered(&p)
     })
 }
 
-fn render_to_dir(dir: &Path, profile: &TomlProfile) -> std::io::Result<()> {
+pub fn render_to_dir(dir: &Path, profile: &monitor_profiles::Profile) -> std::io::Result<()> {
     let (content, warnings) = monitor_profiles::render::render_lua(profile);
     for warning in warnings {
         eprintln!("WARNING {}: {warning}", profile.name);
@@ -143,6 +204,10 @@ pub fn write_if_changed_atomic(path: &Path, content: &str) -> std::io::Result<()
     if fs::read_to_string(path).is_ok_and(|current| current == content) {
         return Ok(());
     }
+    write_atomic(path, content, None)
+}
+
+fn write_atomic(path: &Path, content: &str, mode: Option<u32>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -150,6 +215,9 @@ pub fn write_if_changed_atomic(path: &Path, content: &str) -> std::io::Result<()
     let extension = path.extension().and_then(|x| x.to_str()).unwrap_or("");
     tmp.set_extension(format!("{extension}.tmp-{}", std::process::id()));
     fs::write(&tmp, content)?;
+    if let Some(mode) = mode {
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    }
     fs::rename(tmp, path)
 }
 
@@ -378,5 +446,28 @@ mod tests {
         let rendered = fs::read_to_string(dir.join("a.lua")).unwrap();
         assert!(rendered.contains("Do not edit"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_folder_is_not_writable() {
+        let base = std::env::temp_dir().join(format!("hyprstate-access-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        assert!(!is_writable_dir(&base));
+        fs::create_dir_all(&base).unwrap();
+        assert!(is_writable_dir(&base));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_file_with_a_shared_profile_is_migrated() {
+        let base = std::env::temp_dir().join(format!("hyprstate-migrated-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (user, system) = (base.join("user"), base.join("system"));
+        fs::create_dir_all(&user).unwrap();
+        fs::write(user.join("desk.conf"), "#@ match = A\n").unwrap();
+        assert!(has_unmigrated_legacy(&user, &system));
+        write_profile(&system, "desk", "DP-1");
+        assert!(!has_unmigrated_legacy(&user, &system));
+        fs::remove_dir_all(&base).unwrap();
     }
 }

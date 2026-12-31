@@ -763,6 +763,27 @@ mod tests {
     }
 
     #[test]
+    fn a_planted_link_leaves_its_target_alone() {
+        for (action, act) in ACTIONS {
+            let t = TempDirs::new(&format!("{action}-planted"), true);
+            let private = t.base.join("private");
+            fs::write(&private, "precious").unwrap();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+            let planted = t.shared(&format!("desk.toml.tmp-{}", std::process::id()));
+            std::os::unix::fs::symlink(&private, planted).unwrap();
+            assert_eq!(act(&t, false), 0, "{action}");
+            assert_eq!(
+                fs::read_to_string(&private).unwrap(),
+                "precious",
+                "{action}"
+            );
+            let mode = fs::metadata(&private).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{action}");
+            assert!(!t.shared("desk.toml").is_symlink(), "{action}");
+        }
+    }
+
+    #[test]
     fn migrate_dry_run_changes_nothing() {
         let t = TempDirs::new("dry-run", true);
         fs::write(t.user("desk.conf"), LEGACY_CONF).unwrap();

@@ -1,6 +1,7 @@
 use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Write};
 use std::ops::Deref;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -243,12 +244,26 @@ fn write_atomic(path: &Path, content: &str, mode: Option<u32>) -> io::Result<()>
     }
     let mut tmp = PathBuf::from(path);
     let extension = path.extension().and_then(|x| x.to_str()).unwrap_or("");
-    tmp.set_extension(format!("{extension}.tmp-{}", std::process::id()));
-    fs::write(&tmp, content)?;
-    if let Some(mode) = mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    let unpredictable = RandomState::new().hash_one(std::process::id());
+    tmp.set_extension(format!("{extension}.tmp-{unpredictable:016x}"));
+    let mut file = create_new_file(&tmp)?;
+    let written = mode
+        .map_or(Ok(()), |mode| {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+        })
+        .and_then(|()| file.write_all(content.as_bytes()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(tmp, path)
+    written
+}
+
+fn create_new_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 pub fn select_profile<'a>(
@@ -498,6 +513,39 @@ mod tests {
         assert!(has_unmigrated_legacy(&user, &system));
         write_profile(&system, "desk", "DP-1");
         assert!(!has_unmigrated_legacy(&user, &system));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_temporary_file_is_never_opened_through_a_link() {
+        let base = std::env::temp_dir().join(format!("hyprstate-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for target in ["present", "absent"] {
+            let link = base.join(format!("to-{target}"));
+            std::os::unix::fs::symlink(base.join(target), &link).unwrap();
+        }
+        fs::write(base.join("present"), "precious").unwrap();
+        for target in ["present", "absent"] {
+            let error = create_new_file(&base.join(format!("to-{target}"))).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(
+            fs::read_to_string(base.join("present")).unwrap(),
+            "precious"
+        );
+        assert!(!base.join("absent").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let base = std::env::temp_dir().join(format!("hyprstate-failed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("desk.toml");
+        fs::create_dir_all(target.join("occupied")).unwrap();
+        assert!(write_atomic(&target, "text", None).is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
         fs::remove_dir_all(&base).unwrap();
     }
 }

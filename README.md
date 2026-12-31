@@ -125,6 +125,14 @@ sudo gpasswd -a "$USER" monitor-profiles   # re-login for it to take effect
 No username is baked into the packaging — the admin decides who is in the
 group. An absent directory is not an error; it just means no shared profiles.
 
+`profile save` and `profile migrate` write the TOML to
+`/etc/monitor-profiles/` when you can write there, and remove a same-named
+TOML in `~/.config/hypr/profiles/`, because that copy would hide the shared
+one. Without access they write to `~/.config/hypr/profiles/` and print a note
+that the login screen will not see the profile. A name that exists in either
+directory needs `--force`. The rendered `.lua` always stays in
+`~/.config/hypr/profiles/`.
+
 `profile migrate` converts legacy `.conf`/`.lua` profiles to TOML and refuses
 any conversion that would yield zero monitors; `profile verify` re-parses both
 forms and reports any drift. Both are pure file operations and do not touch

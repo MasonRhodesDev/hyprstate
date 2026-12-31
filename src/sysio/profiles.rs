@@ -43,19 +43,49 @@ impl ProfileDirs {
     }
 
     pub fn existing(&self, name: &str) -> Option<PathBuf> {
-        Some(toml_path(&self.user, name)).filter(|path| path.exists())
+        [&self.user, &self.shared]
+            .map(|dir| toml_path(dir, name))
+            .into_iter()
+            .find(|path| path.exists())
     }
 
     pub fn target(&self, name: &str) -> PathBuf {
-        toml_path(&self.user, name)
+        let dir = if self.shared_writable {
+            &self.shared
+        } else {
+            &self.user
+        };
+        toml_path(dir, name)
     }
 
     pub fn store(&self, name: &str, toml: &str) -> io::Result<Stored> {
         let path = self.target(name);
-        write_if_changed_atomic(&path, toml)?;
+        if !self.shared_writable {
+            write_if_changed_atomic(&path, toml)?;
+            return Ok(Stored {
+                path,
+                removed_user_copy: None,
+            });
+        }
+        write_atomic(&path, toml, Some(SHARED_PROFILE_MODE))?;
+        let user_copy = toml_path(&self.user, name);
+        let hides_shared =
+            user_copy.exists() && user_copy.canonicalize()? != path.canonicalize()?;
+        if hides_shared {
+            fs::remove_file(&user_copy).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "wrote {}, but {} still hides it and cannot be removed: {e}",
+                        path.display(),
+                        user_copy.display()
+                    ),
+                )
+            })?;
+        }
         Ok(Stored {
             path,
-            removed_user_copy: None,
+            removed_user_copy: hides_shared.then_some(user_copy),
         })
     }
 }

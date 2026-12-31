@@ -3,12 +3,11 @@ use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::pure::profiles::{EdpPolicy, GpuPref, render_profile_lua};
+use crate::pure::profiles::{EdpPolicy, GpuPref, MonitorSnapshot, render_profile_lua};
 use crate::sysio::profiles::{
     ProfileDirs, active_profile_name, is_rendered, load_profiles, monitor_signature,
     monitor_snapshot_all, render_to_dir, repoint_active_profile,
 };
-use hyprstate_fsm::profiles::MonitorSnapshot;
 use monitor_profiles::to_toml;
 
 pub struct SaveOpts {

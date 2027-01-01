@@ -445,9 +445,9 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "logind-session"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2fbb47c68fb30feac31610524626f85f17a55953aa211bd98db8a17dca4e1329"
+checksum = "b066c3c453b99f9e59c24d3c26ab12eedf75ff189b46cba7607ee4dcfcc3d8f0"
 dependencies = [
  "libc",
  "zbus",

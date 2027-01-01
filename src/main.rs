@@ -63,7 +63,7 @@ enum Cmd {
             help = "save: explicit `#@ priority` (default: implicit match count)"
         )]
         priority: Option<i64>,
-        #[arg(long, help = "save: overwrite an existing profile")]
+        #[arg(long, help = "save, migrate: overwrite an existing profile")]
         force: bool,
         #[arg(long, help = "migrate: report conversions without writing TOML files")]
         dry_run: bool,

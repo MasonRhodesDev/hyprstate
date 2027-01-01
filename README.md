@@ -6,7 +6,7 @@ Single-process session state machine for Hyprland on Framework 16. Owns lid, mon
 
 - **Lid switch.** Holds a logind `handle-lid-switch:block` inhibitor so logind doesn't suspend on lid close. The FSM decides instead. `#@ lid-ac = defer` in power.conf makes a closed lid on the charger park (panel off, no countdown) until the charger is pulled; the default `suspend` runs the lid chain on AC too.
 - **eDP-2 enable/disable.** Disabled when lid closed, re-enabled (via `hyprctl reload`) when lid opens. Hard invariant, re-asserted on `configreloaded` and by the reconciler, which runs on compositor, lock, resume and AC events plus one safety tick every 5 min (see [Event sources](#event-sources-not-pollers)).
-- **Monitor profiles.** Auto-applies a profile based on the set of currently-connected monitors. Profiles are neutral TOML ([monitor-profiles](https://github.com/MasonRhodesDev/monitor-profiles)) read from `~/.config/hypr/profiles/` and the shared `/etc/monitor-profiles/`, with the Hyprland config rendered from them. Legacy `.conf`/`.lua` profiles still load; `hyprstate profile migrate` converts them.
+- **Monitor profiles.** Auto-applies a profile based on the set of currently-connected monitors. Profiles are neutral TOML ([monitor-profiles](https://github.com/MasonRhodesDev/monitor-profiles)) read from `~/.config/hypr/profiles/` and the shared `/etc/monitor-profiles/`, with the Hyprland config rendered from them. Legacy `.conf`/`.lua` profiles are not loaded. `hyprstate profile migrate` converts them to TOML.
 - **Suspend grace.** Lid close → a `#@ lid-grace` window (default 30 s; 0 locks and suspends at once) before suspending. Cancellable by lid reopen, monitor hotplug, or new idle inhibitor. Countdowns started by a request (idle, battery-low) keep a fixed 30 s.
 - **Idle-inhibitor awareness.** If an inhibitor is already active at lid close, media is paused (`playerctl --all-players pause`) and the countdown is deferred until the inhibitor releases. Claims are sensed from logind (idle or sleep inhibitors in block mode, with hyprstate's own lid block and the baseline daemons excluded) and from the compositor (`hyprctl clients` reporting `inhibitingIdle`), never from log text. The compositor view is sampled at lid close, at a suspend request, on each reconcile pass and, only while Deferred waits on such a claim, every 5 s. Claims made solely over D-Bus to hypridle's ScreenSaver interface (a game overlay) are not visible to the lid path.
 - **Lock-before-suspend.** Calls `Session.Lock()` before `Manager.Suspend()`, waits up to 2s for a live locker (`LockedHint` plus compositor session lock). A stuck `LockedHint` aborts suspend.
@@ -134,9 +134,12 @@ directory needs `--force`. The rendered `.lua` always stays in
 `~/.config/hypr/profiles/`.
 
 `profile migrate` converts legacy `.conf`/`.lua` profiles to TOML and refuses
-any conversion that would yield zero monitors; `profile verify` re-parses both
-forms and reports any drift. Both are pure file operations and do not touch
-the running compositor.
+any conversion that would yield zero monitors. `profile verify` re-parses both
+forms and reports any drift, but it skips a profile once its `.lua` has been
+rendered from the TOML. Both commands read the connected monitors through
+`hyprctl` and change nothing in the compositor themselves. A running daemon
+sees the TOML that `profile migrate` writes and applies it if it is the best
+match for the connected monitors.
 
 ## Install
 

@@ -86,6 +86,7 @@ have moved the world.
 src/, crates/   Rust sources — a single `hyprstate` binary (daemon, powerd, CLI)
 dist/           packaged units, dbus policy, udev rule, sleep hook, presets
 packaging/      hyprstate.spec (Fedora), PKGBUILD (Arch), build-srpm.sh, migrate-from-devinstall.sh
+flake.nix       Nix package, overlay, checks and dev shell
 ```
 
 ## Subcommands
@@ -143,9 +144,9 @@ match for the connected monitors.
 
 ## Install
 
-Packaged install only (Fedora COPR / Arch). The binary is built with `cargo
+Packaged install only (Fedora COPR / Arch / Nix). The binary is built with `cargo
 build --release`; the units, dbus policy, udev rule, sleep hook, and presets
-are installed from `dist/` by the spec / PKGBUILD.
+are installed from `dist/` by the spec / PKGBUILD / `flake.nix`.
 
 **Arch** — add the `[mason]` repo to `/etc/pacman.conf`, then install:
 
@@ -167,7 +168,59 @@ sudo dnf copr enable solaris765/hyprstate
 sudo dnf install hyprstate
 ```
 
-Then enable the units:
+**Nix**
+
+The flake supports `x86_64-linux` and `aarch64-linux`. Build it, or install it
+into your profile:
+
+```sh
+nix build github:MasonRhodesDev/hyprstate
+nix profile install github:MasonRhodesDev/hyprstate
+```
+
+A profile install does not set up the root service, the udev rule or the sleep
+hook. On NixOS, add the flake as an input:
+
+```nix
+inputs.hyprstate.url = "github:MasonRhodesDev/hyprstate";
+```
+
+Then use `inputs.hyprstate.packages.${system}.default`, or add
+`inputs.hyprstate.overlays.default` to `nixpkgs.overlays` and use
+`pkgs.hyprstate`. NixOS does not set up the services from the package alone, so
+add this to your configuration:
+
+```nix
+environment.systemPackages = [ pkgs.hyprstate ];
+
+systemd.packages = [ pkgs.hyprstate ];
+services.dbus.packages = [ pkgs.hyprstate ];
+services.udev.packages = [ pkgs.hyprstate ];
+environment.etc."systemd/system-sleep/hyprstate".source =
+  "${pkgs.hyprstate}/lib/systemd/system-sleep/hyprstate";
+
+systemd.services.hyprstate-powerd.wantedBy = [ "multi-user.target" ];
+systemd.user.services.hyprstate = {
+  wantedBy = [ "graphical-session.target" ];
+  enableDefaultPath = false;
+};
+
+users.groups.monitor-profiles = { };
+systemd.tmpfiles.rules = [ "d /etc/monitor-profiles 2775 root monitor-profiles -" ];
+
+services.power-profiles-daemon.enable = false;
+```
+
+The `wantedBy` lines start both units, because NixOS ignores the presets in the
+package. The `environment.etc` line is needed because NixOS does not link sleep
+hooks from packages. `enableDefaultPath = false` keeps the `PATH` of your
+session, where the daemon finds `hyprctl`, `playerctl` and `notify-send`.
+
+In a checkout, `nix develop` opens a shell with the Rust toolchain, and
+`nix flake check` builds the package and runs the tests.
+
+On Arch and Fedora, enable the units after the install. The NixOS configuration
+above already does this.
 
 ```sh
 sudo systemctl enable --now hyprstate-powerd     # root effector
